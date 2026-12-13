@@ -1130,31 +1130,39 @@
 }
 
 
-/* Bilingual download guidance stays directly below the download action. */
+/* Keep the bilingual label inside the existing download button. */
 .player-info .download-action {
   display: flex;
   flex: 0 0 auto;
   flex-direction: column;
   align-items: center;
-  gap: 7px;
   min-width: 0;
   max-width: 100%;
+}
+.player-info .download-button {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  text-align: center;
 }
 .player-info .download-help {
   display: block;
   max-width: 100%;
-  color: #aaa79e;
-  font-family: 'DM Mono', monospace;
-  font-size: 9px;
-  line-height: 1.5;
-  text-align: center;
-  overflow-wrap: anywhere;
+  color: inherit;
+  font-family: inherit;
+  font-size: 8px;
+  font-weight: 500;
+  line-height: 1.3;
+  opacity: .82;
+  white-space: normal;
 }
 @media (max-width: 700px) {
   .player-info .download-action { width: 100%; }
-  .player-info .download-help { font-size: 10px; }
+  .player-info .download-help { font-size: 9px; }
 }
 @media (orientation: landscape) and (max-height: 560px) {
-  .player-info .download-action { width: auto; max-width: 48%; gap: 3px; }
-  .player-info .download-help { font-size: 8px; }
+  .player-info .download-action { width: auto; max-width: 48%; }
+  .player-info .download-help { font-size: 7px; }
 }
