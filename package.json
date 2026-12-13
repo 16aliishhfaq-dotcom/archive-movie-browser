@@ -7,30 +7,40 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "test": "node --test \"src/**/*.test.js\"",
-    "index": "node scripts/build-poster-index.mjs",
+    "test": "node --test \"src/**/*.test.js\" \"api/**/*.test.js\" \"tests/**/*.test.js\"",
     "tv": "node scripts/build-tv-lineups.mjs",
     "contributors": "node scripts/contributors.mjs",
     "stations": "node scripts/build-stations.mjs",
-    "lint": "eslint ."
+    "lint": "eslint .",
+    "test:stream": "node --test src/services/archiveStream.test.js cloudflare/archive-movie-proxy.test.mjs cloudflare/catalog-cache-version.test.mjs",
+    "pretest": "npm ci --prefix mcp --no-audit --no-fund",
+    "test:health": "node --test tests/health.test.js",
+    "load:test": "node scripts/load-test.mjs"
   },
   "dependencies": {
+    "@modelcontextprotocol/server": "^2.4.0",
+    "@neondatabase/serverless": "^1.0.2",
     "@simplewebauthn/browser": "^14.0.0",
     "@simplewebauthn/server": "^14.0.3",
-    "lucide-react": "^1.55.0",
     "react": "^19.3.1",
-    "react-dom": "^19.3.1"
+    "react-dom": "^19.3.1",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
+    "@vitejs/plugin-legacy": "^8.2.5",
     "@vitejs/plugin-react": "^6.1.2",
+    "abortcontroller-polyfill": "^1.7.8",
     "autoprefixer": "^10.6.1",
     "eslint": "^10.12.0",
     "eslint-plugin-react-hooks": "^7.1.1",
     "globals": "^17.13.0",
     "postcss": "^8.5.28",
-    "tailwindcss": "^3.4.19",
     "vite": "^8.3.4",
+    "whatwg-fetch": "^3.6.20",
     "wrangler": "^4.149.0"
+  },
+  "overrides": {
+    "ws": "^8.23.0"
   }
 }

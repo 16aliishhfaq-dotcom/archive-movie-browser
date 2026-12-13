@@ -1,52 +1,1112 @@
-import React, { Suspense, lazy } from 'react';
-import ArchiveMovieBrowser from './components/ArchiveMovieBrowser';
-import SaveLinkPanel from './components/SaveLinkPanel';
-import { parseSitePath, redirectFor } from './services/archiveUrl';
-import { adoptFromLink } from './services/profile';
-import { pageFor } from './services/pages';
+import React, { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import { getArchiveStreamUrl, getArchiveDownloadUrl, isArchiveDownloadUrl } from './services/archiveStream.js';
+import { normalizeSelectedMovie, getSafeMovieLinks } from './services/movieSelection.js';
+import ErrorBoundary from './components/ErrorBoundary.jsx';
+import { readLocalStorage, writeLocalStorage, removeLocalStorage } from './services/safeStorage.js';
+import { normalizeCatalogData, getOptimizedPosterUrl } from './services/catalogData.js';
+import { normalizeHomeCatalog } from './services/catalogShelves.js';
+import { HLS_PLAYBACK_CONFIG } from './services/hlsPlayback.js';
+import { createHlsRecoveryController, getNativeHlsRecoveryAction, HLS_RECOVERY_LIMITS } from './services/hlsRecovery.js';
+import { CATALOG_EDGE_URL, MOVIE_CHANGE_KEY } from './services/catalogClient.js';
+import { buildArchivePlaybackSources, getArchiveItemFileName, getArchiveItemIdentifier, getArchiveVideoCandidates, groupArchiveSeasons, getFailoverResumeTime } from './services/archivePlayback.js';
 
-// The side pages load on demand so the film browser stays small
-const PAGES = {
-  '/': lazy(() => import('./pages/HomePage')),
-  '/tv': lazy(() => import('./pages/TvPage')),
-  '/mcp': lazy(() => import('./pages/McpPage')),
-  '/stats': lazy(() => import('./pages/StatsPage')),
-  '/lists': lazy(() => import('./pages/ListsPage')),
-  '/takedown': lazy(() => import('./pages/TakedownPage')),
-  '/from-archive': lazy(() => import('./pages/FromArchivePage')),
-  '/iptv': lazy(() => import('./pages/IptvPage')),
-  '/collection': lazy(() => import('./pages/CollectionPage')),
-  '/details': lazy(() => import('./pages/ArchiveListPage')),
-  '/channels': lazy(() => import('./pages/CommunityPage')),
-  '/halloween': lazy(() => import('./pages/HalloweenPage')),
-  '/feedback': lazy(() => import('./pages/FeedbackPage')),
-  '/c': lazy(() => import('./pages/ChannelPage')),
-  '/u': lazy(() => import('./pages/ProfilePage')),
-};
-const ProfilePage = lazy(() => import('./pages/ArchiveProfilePage'));
+const imageFallback = 'https://placehold.co/480x720/171717/f5f5f5?text=No+Poster';
+const INSTALL_CHECK_INTERVAL = 24 * 60 * 60 * 1000;
 
-export default function App() {
-  // An edit link (/u/<id>#key=...) moves the profile into this browser before anything renders
-  if (adoptFromLink(window.location.pathname, window.location.hash)) { window.location.replace(window.location.pathname); return null; }
-  // The panel would sit over the TV player's controls
-  const onTv = /^\/(tv|c\/[^/]+)$/.test(window.location.pathname.replace(/\/+$/, ''));
-  return <><Routed />{!onTv && <SaveLinkPanel />}</>;
+function revealAppShell() {
+  document.documentElement.classList.add('reelbox-app-ready');
+  document.getElementById('reelbox-boot')?.remove();
 }
 
-function Routed() {
-  const redirect = redirectFor(window.location.pathname, window.location.search);
-  if (redirect) { window.location.replace(redirect); return null; }
-  const list = parseSitePath(window.location.pathname);
-  if (list?.type === 'list' || list?.type === 'profile') {
-    const Page = list.type === 'list' ? PAGES['/details'] : ProfilePage;
-    return <Suspense fallback={<div className="min-h-screen bg-ink" />}><Page user={list.user} id={list.id} /></Suspense>;
+function requestSignal(signal, timeoutMs) {
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
+    if (!signal) return timeoutSignal;
+    if (typeof AbortSignal.any === 'function') return AbortSignal.any([signal, timeoutSignal]);
   }
-  const match = pageFor(window.location.pathname, window.location.search, window.location.hash);
-  const Page = match && PAGES[match.key];
-  if (!Page) return <ArchiveMovieBrowser />;
-  return (
-    <Suspense fallback={<div className="min-h-screen bg-ink" />}>
-      <Page slug={match.slug} />
-    </Suspense>
+
+  // Older TV browsers do not implement AbortSignal.timeout/any. Keep request
+  // cancellation and a bounded timeout with the older AbortController API.
+  if (typeof AbortController !== 'function') return signal || undefined;
+  const controller = new AbortController();
+  const timeoutId = window.setTimeout(() => controller.abort(), timeoutMs);
+  controller.signal.addEventListener('abort', () => window.clearTimeout(timeoutId), { once: true });
+  if (signal) {
+    if (signal.aborted) controller.abort();
+    else signal.addEventListener('abort', () => controller.abort(), { once: true });
+  }
+  return controller.signal;
+}
+
+function getArchiveEmbedUrl(source) {
+  try {
+    const url = new URL(source);
+    const host = url.hostname.toLowerCase();
+    if (host !== 'archive.org' && !host.endsWith('.archive.org')) return null;
+    const parts = url.pathname.split('/').filter(Boolean);
+    const route = parts[0];
+    if (!['download', 'details', 'embed'].includes(route) || !parts[1]) return null;
+    const identifier = decodeURIComponent(parts[1]);
+    const embed = new URL('https://archive.org/embed/' + encodeURIComponent(identifier));
+    if (route === 'download' && parts.length > 2) {
+      const filename = decodeURIComponent(parts.slice(2).join('/'));
+      embed.searchParams.set('file', filename);
+    }
+    embed.searchParams.set('autoplay', '1');
+    return embed.toString();
+  } catch { return null; }
+}
+
+function makeArchiveDownloadUrl(identifier, filename) {
+  return 'https://archive.org/download/' + encodeURIComponent(identifier) + '/' +
+    filename.split('/').map(encodeURIComponent).join('/');
+}
+
+const VIDEO_MIME_TYPES = {
+  mp4: 'video/mp4',
+  m4v: 'video/mp4',
+  mpeg4: 'video/mp4',
+};
+
+function getVideoMimeType(source) {
+  try {
+    const extension = new URL(source).pathname.split('.').pop().toLowerCase();
+    return VIDEO_MIME_TYPES[extension] || '';
+  } catch { return ''; }
+}
+
+function isDirectVideoUrl(source) {
+  return Boolean(getVideoMimeType(source));
+}
+
+function isHlsSource(source) {
+  try { return /\.m3u8?$/i.test(new URL(source).pathname); }
+  catch { return false; }
+}
+
+let hlsLibraryPromise;
+function loadHlsJs() {
+  if (window.Hls) return Promise.resolve(window.Hls);
+  if (hlsLibraryPromise) return hlsLibraryPromise;
+  hlsLibraryPromise = new Promise((resolve, reject) => {
+    const script = document.createElement('script');
+    let settled = false;
+    const finish = (error, Hls) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timeoutId);
+      script.onload = null;
+      script.onerror = null;
+      if (error) {
+        script.remove();
+        reject(error);
+      } else resolve(Hls);
+    };
+    const timeoutId = window.setTimeout(() => {
+      finish(new Error('HLS playback engine load timed out'));
+    }, HLS_RECOVERY_LIMITS.scriptLoadTimeoutMs);
+    script.src = 'https://cdn.jsdelivr.net/npm/hls.js@1.7.4/dist/hls.min.js';
+    script.async = true;
+    script.crossOrigin = 'anonymous';
+    script.onload = () => window.Hls
+      ? finish(null, window.Hls)
+      : finish(new Error('HLS.js failed to initialize'));
+    script.onerror = () => finish(new Error('Could not load HLS playback engine'));
+    document.head.appendChild(script);
+  }).catch(error => {
+    // Do not pin a transient CDN failure for the lifetime of this page.
+    hlsLibraryPromise = null;
+    throw error;
+  });
+  return hlsLibraryPromise;
+}
+
+function HlsVideoPlayer({ source, poster, onPlaybackError }) {
+  const videoRef = useRef(null);
+  const errorCallbackRef = useRef(onPlaybackError);
+  const isNativeHlsRef = useRef(false);
+  errorCallbackRef.current = onPlaybackError;
+
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return undefined;
+    let hls = null;
+    let hlsRecovery = null;
+    let active = true;
+    isNativeHlsRef.current = false;
+    let nativeRetryTimer = null;
+    let nativeOfflineTimer = null;
+    let startupTimer = null;
+    let nativeRecoveryAttempts = 0;
+    let nativeMetadataHandler = null;
+    let hasReportedPlaybackError = false;
+    const proxyUrl = CATALOG_EDGE_URL + '/hls?url=' + encodeURIComponent(source);
+    startupTimer = window.setTimeout(() => reportPlaybackError(), HLS_RECOVERY_LIMITS.startupTimeoutMs);
+
+    const clearRecoveryTimers = () => {
+      if (nativeRetryTimer !== null) window.clearTimeout(nativeRetryTimer);
+      if (nativeOfflineTimer !== null) window.clearTimeout(nativeOfflineTimer);
+      if (startupTimer !== null) window.clearTimeout(startupTimer);
+      nativeRetryTimer = null;
+      nativeOfflineTimer = null;
+      startupTimer = null;
+      if (nativeMetadataHandler) video.removeEventListener('loadedmetadata', nativeMetadataHandler);
+      nativeMetadataHandler = null;
+    };
+    const reportPlaybackError = () => {
+      if (!active || hasReportedPlaybackError) return;
+      hasReportedPlaybackError = true;
+      clearRecoveryTimers();
+      hlsRecovery?.cleanup();
+      window.removeEventListener('online', recoverNativePlayback);
+      errorCallbackRef.current?.();
+    };
+    const handleStartupReady = () => {
+      if (startupTimer !== null) window.clearTimeout(startupTimer);
+      startupTimer = null;
+    };
+    const recoverNativePlayback = () => {
+      if (!active || !isNativeHlsRef.current) return;
+      if (nativeOfflineTimer !== null) window.clearTimeout(nativeOfflineTimer);
+      nativeOfflineTimer = null;
+      const resumeAt = Number.isFinite(video.currentTime) ? video.currentTime : 0;
+      nativeMetadataHandler = () => {
+        nativeMetadataHandler = null;
+        if (!active) return;
+        if (resumeAt > 0 && Number.isFinite(video.duration)) {
+          video.currentTime = Math.min(resumeAt, Math.max(0, video.duration - 0.25));
+        }
+        video.play().catch(() => {});
+      };
+      video.addEventListener('loadedmetadata', nativeMetadataHandler, { once: true });
+      video.load();
+    };
+    const handleNativeVideoError = () => {
+      if (!active || !isNativeHlsRef.current || !video.error) return;
+      // Native HLS browsers own their internal retry logic. Only restart once for an
+      // explicit network error, preserving the playhead; decoder/format errors fallback.
+      const nativeAction = getNativeHlsRecoveryAction({
+        mediaErrorCode: video.error.code,
+        attempts: nativeRecoveryAttempts,
+        online: navigator.onLine !== false,
+      });
+      if (nativeAction === 'retry-network' || nativeAction === 'wait-online') {
+        nativeRecoveryAttempts += 1;
+        if (nativeAction === 'wait-online') {
+          nativeOfflineTimer = window.setTimeout(reportPlaybackError, HLS_RECOVERY_LIMITS.offlineWaitMs);
+          window.addEventListener('online', recoverNativePlayback, { once: true });
+        } else {
+          nativeRetryTimer = window.setTimeout(recoverNativePlayback, 1000);
+        }
+        return;
+      }
+      reportPlaybackError();
+    };
+
+
+    const startPlayback = async () => {
+      // Safari and some TV browsers have native HLS decoders.
+      if (video.canPlayType('application/vnd.apple.mpegurl')) {
+        isNativeHlsRef.current = true;
+        video.src = proxyUrl;
+        video.addEventListener('loadedmetadata', handleStartupReady, { once: true });
+        video.load();
+        video.play().catch(() => {});
+        return;
+      }
+
+      const Hls = await loadHlsJs();
+      if (!active) return;
+      if (!Hls.isSupported()) {
+        reportPlaybackError();
+        return;
+      }
+
+      hls = new Hls(HLS_PLAYBACK_CONFIG);
+      hlsRecovery = createHlsRecoveryController({
+        hls,
+        networkErrorType: Hls.ErrorTypes.NETWORK_ERROR,
+        mediaErrorType: Hls.ErrorTypes.MEDIA_ERROR,
+        isOnline: () => navigator.onLine !== false,
+        onFallback: reportPlaybackError,
+        addOnlineListener: listener => window.addEventListener('online', listener),
+        removeOnlineListener: listener => window.removeEventListener('online', listener),
+      });
+      hls.on(Hls.Events.ERROR, (_event, data) => hlsRecovery?.handleError(data));
+      hls.on(Hls.Events.MANIFEST_PARSED, () => {
+        handleStartupReady();
+        if (active) video.play().catch(() => {});
+      });
+      hls.loadSource(proxyUrl);
+      hls.attachMedia(video);
+    };
+
+    video.addEventListener('error', handleNativeVideoError);
+    startPlayback().catch(reportPlaybackError);
+
+    return () => {
+      active = false;
+      video.removeEventListener('error', handleNativeVideoError);
+      video.removeEventListener('loadedmetadata', handleStartupReady);
+      window.removeEventListener('online', recoverNativePlayback);
+      clearRecoveryTimers();
+      hlsRecovery?.cleanup();
+      if (hls) hls.destroy();
+      video.pause();
+      video.removeAttribute('src');
+      video.load();
+    };
+  }, [source]);
+
+  return <video ref={videoRef} controls autoPlay playsInline preload="metadata" poster={poster || undefined} />;
+}
+
+async function resolveArchivePlaybackSources(source, signal) {
+  if (isHlsSource(source)) {
+    return { sources: [{ server: 'HLS', url: source }], identifier: null, metadata: null, seasons: [], selectedEpisode: null };
+  }
+  const directSource = isDirectVideoUrl(source) ? source : null;
+  const identifier = getArchiveItemIdentifier(source);
+  if (!identifier) {
+    return { sources: directSource ? [{ server: 'DIRECT', url: directSource }] : [], identifier: null, metadata: null, seasons: [], selectedEpisode: null };
+  }
+
+  // A direct MP4 URL is an explicit playback choice. Start it immediately; discover
+  // storage-host alternatives and episode metadata in the background so the first frame
+  // never waits on Archive.org's metadata API.
+  if (directSource) {
+    const fileName = getArchiveItemFileName(directSource);
+    const metadataPromise = fetch('https://archive.org/metadata/' + encodeURIComponent(identifier), {
+      headers: { Accept: 'application/json' },
+      cache: 'force-cache',
+      signal,
+    }).then(response => response.ok ? response.json() : null).catch(() => null);
+    return {
+      sources: [{ server: 'ARCHIVE', url: directSource, fileName }],
+      identifier, metadata: null, metadataPromise, seasons: [], selectedEpisode: null,
+    };
+  }
+
+  // One cached item-metadata request is needed to discover Archive storage hosts and any episodes.
+
+  try {
+    // The item-level metadata response contains its file list plus d1/d2 and dir, so one request
+    // provides the episode catalogue and both direct storage-server routes.
+    const metadataUrl = 'https://archive.org/metadata/' + encodeURIComponent(identifier);
+    const response = await fetch(metadataUrl, {
+      headers: { Accept: 'application/json' },
+      cache: 'force-cache',
+      signal,
+    });
+    if (!response.ok) throw new Error('Archive metadata unavailable');
+    const metadata = await response.json();
+    const files = Array.isArray(metadata.files) ? metadata.files : [];
+    const seasons = groupArchiveSeasons(files);
+
+    if (seasons.length) {
+      const selectedEpisode = seasons[0].episodes[0];
+      return {
+        sources: buildArchivePlaybackSources(metadata, identifier, selectedEpisode.file),
+        identifier,
+        metadata,
+        seasons,
+        selectedEpisode,
+      };
+    }
+
+    const candidates = getArchiveVideoCandidates(files).slice(0, 3);
+    const sources = candidates.flatMap(file => buildArchivePlaybackSources(metadata, identifier, file.name));
+    if (directSource && !sources.some(item => item.url === directSource)) {
+      sources.push({ server: 'DIRECT', url: directSource, fileName: null });
+    }
+    if (sources.length) {
+      return {
+        sources: sources.slice(0, 10),
+        identifier,
+        metadata,
+        seasons: [],
+        selectedEpisode: null,
+      };
+    }
+    return {
+      sources: directSource ? [{ server: 'ARCHIVE', url: directSource }] : [],
+      identifier, metadata, seasons: [], selectedEpisode: null,
+    };
+  } catch {
+    return {
+      sources: directSource ? [{ server: 'ARCHIVE', url: directSource }] : [],
+      identifier, metadata: null, seasons: [], selectedEpisode: null,
+    };
+  }
+}
+
+async function fetchArchiveCatalog(searchParams, signal) {
+  if (searchParams.get('categories') === '1') {
+    return { data: { categories: ['Archive.org'] } };
+  }
+
+  const limit = Math.min(24, Math.max(1, Number.parseInt(searchParams.get('limit') || '24', 10) || 24));
+  const offset = Math.max(0, Number.parseInt(searchParams.get('offset') || '0', 10) || 0);
+  const query = String(searchParams.get('q') || '').trim().slice(0, 100)
+    .replace(/["\\[\\]{}:*]/g, ' ')
+    .replace(/\\s+/g, ' ')
+    .trim();
+
+  const searchUrl = new URL('https://archive.org/advancedsearch.php');
+  searchUrl.searchParams.set('q', query ? 'mediatype:movies AND (' + query + ')' : 'mediatype:movies');
+  searchUrl.searchParams.append('fl[]', 'identifier');
+  searchUrl.searchParams.append('fl[]', 'title');
+  searchUrl.searchParams.set('rows', String(limit));
+  searchUrl.searchParams.set('page', String(Math.floor(offset / limit) + 1));
+  searchUrl.searchParams.set('output', 'json');
+  searchUrl.searchParams.append('sort[]', 'downloads desc');
+
+  const searchResponse = await fetch(searchUrl.toString(), { headers: { Accept: 'application/json' }, signal: requestSignal(signal, 9000) });
+  if (!searchResponse.ok) throw new Error('Archive.org search unavailable');
+  const searchData = await searchResponse.json();
+  const docs = searchData?.response?.docs || [];
+  const movies = [];
+
+  // Resolve exact playback files for only the first four results. Remaining cards use
+  // Archive.org's own details player, limiting metadata calls during provider outages.
+  for (let index = 0; index < docs.length; index += 4) {
+    const batch = await Promise.all(docs.slice(index, index + 4).map(async (doc, batchIndex) => {
+      const identifier = String(doc.identifier || '').trim();
+      if (!/^[a-zA-Z0-9._-]{1,200}$/.test(identifier)) return null;
+      let movieLink = 'https://archive.org/details/' + encodeURIComponent(identifier);
+      if (index + batchIndex < 4) {
+        try {
+          const metadataResponse = await fetch('https://archive.org/metadata/' + encodeURIComponent(identifier), {
+            headers: { Accept: 'application/json' },
+            signal: requestSignal(signal, 6000),
+          });
+          if (metadataResponse.ok) {
+            const metadataData = await metadataResponse.json();
+            const file = getArchiveVideoCandidates(metadataData.files)[0] || null;
+            if (file) movieLink = makeArchiveDownloadUrl(identifier, file.name);
+          }
+        } catch (error) {
+          if (signal?.aborted) throw error;
+          /* Details embed remains playable if file metadata is unavailable. */
+        }
+      }
+      return {
+        id: 'archive-' + identifier,
+        movie_name: String(doc.title || identifier).trim().slice(0, 240),
+        category: 'Archive.org',
+        poster: 'https://archive.org/services/img/' + encodeURIComponent(identifier),
+        movie_link: movieLink,
+        direct_archive: movieLink.includes('/details/'),
+      };
+    }));
+    movies.push(...batch.filter(Boolean));
+  }
+
+  return { data: { movies, total: Number(searchData?.response?.numFound || movies.length), limit, offset } };
+}
+
+function readHomeCatalogSnapshot() {
+  let payload = null;
+  try {
+    payload = typeof window !== 'undefined' ? window.__REELBOX_HOME_CATALOG__ || null : null;
+  } catch { /* The browser bootstrap is an optional speed-up. */ }
+  if (!payload) {
+    try {
+      const cached = readLocalStorage('reelbox-home-shelves-v1');
+      payload = cached ? JSON.parse(cached) : null;
+    } catch { payload = null; }
+  }
+  if (!payload) return null;
+  const normalized = normalizeHomeCatalog(payload);
+  return normalized.shelves.length ? normalized : null;
+}
+
+async function fetchCatalogData(searchParams, signal) {
+  const params = new URLSearchParams(searchParams);
+  const isHome = !params.get('q') && !params.get('category') && Number(params.get('offset') || 0) === 0;
+  if (isHome) {
+    params.set('grouped', '1');
+    params.set('shelfLimit', '8');
+    params.set('catalogShape', '5');
+  }
+  const query = params.toString();
+
+  // index.html starts the grouped home request before the main application bundle downloads.
+  // One cached Worker response contains every category's first eight films.
+  const earlyHomeRequest = isHome && typeof window !== 'undefined'
+    ? window.__REELBOX_HOME_CATALOG_PROMISE__
+    : null;
+  if (earlyHomeRequest) {
+    try {
+      const earlyData = await earlyHomeRequest;
+      if (window.__REELBOX_HOME_CATALOG_PROMISE__ === earlyHomeRequest) {
+        window.__REELBOX_HOME_CATALOG_PROMISE__ = null;
+      }
+      if (signal?.aborted) throw signal.reason || new DOMException('Aborted', 'AbortError');
+      if (earlyData && typeof earlyData === 'object') {
+        return isHome
+          ? { data: normalizeHomeCatalog(earlyData), grouped: true }
+          : { data: normalizeCatalogData(earlyData), grouped: false };
+      }
+    } catch (error) {
+      if (window.__REELBOX_HOME_CATALOG_PROMISE__ === earlyHomeRequest) {
+        window.__REELBOX_HOME_CATALOG_PROMISE__ = null;
+      }
+      if (signal?.aborted || error.name === 'AbortError') throw error;
+      /* The early Worker request has already failed; continue directly to Vercel. */
+    }
+  } else {
+    try {
+      const response = await fetch(CATALOG_EDGE_URL + '/catalog' + (query ? '?' + query : ''), {
+        headers: { Accept: 'application/json' },
+        signal: requestSignal(signal, 7000),
+      });
+      if (response.ok) {
+        const payload = await response.json();
+        return isHome
+          ? { data: normalizeHomeCatalog(payload), grouped: true }
+          : { data: normalizeCatalogData(payload), grouped: false };
+      }
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      /* Cloudflare quota/network failures fall through to Vercel, then Archive.org. */
+    }
+  }
+
+  try {
+    const response = await fetch('/api/movies' + (query ? '?' + query : ''), {
+      headers: { Accept: 'application/json' },
+      signal: requestSignal(signal, 7000),
+    });
+    if (response.ok) {
+      const payload = await response.json();
+      return isHome
+        ? { data: normalizeHomeCatalog(payload), grouped: true }
+        : { data: normalizeCatalogData(payload, { forceDirectArchive: true }), grouped: false };
+    }
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    /* Vercel Hobby limits/outages fall through to Archive.org. */
+  }
+
+  const fallback = await fetchArchiveCatalog(params, signal);
+  return isHome
+    ? { data: normalizeHomeCatalog(fallback.data), grouped: true }
+    : { data: normalizeCatalogData(fallback.data), grouped: false };
+}
+
+function CategoryShelf({ shelf, shelfIndex, eagerPosterCount, compactPosters, onMovieClick, onViewAll }) {
+  const trackRef = useRef(null);
+  const scroll = direction => {
+    const track = trackRef.current;
+    if (!track) return;
+    track.scrollBy({
+      left: direction * Math.max(track.clientWidth * 0.82, 220),
+      behavior: 'smooth',
+    });
+  };
+
+  return <section className="category-shelf" aria-label={shelf.category + ' movies'}>
+    <div className="category-shelf-heading">
+      <div className="category-shelf-title">
+        <h3>{shelf.category}</h3>
+        <span>{shelf.total} FILMS</span>
+      </div>
+      <div className="category-shelf-actions">
+        <button className="shelf-scroll-button" type="button" onClick={() => scroll(-1)} aria-label={'Scroll ' + shelf.category + ' left'}>‹</button>
+        <button className="shelf-scroll-button" type="button" onClick={() => scroll(1)} aria-label={'Scroll ' + shelf.category + ' right'}>›</button>
+        <button className="view-all-button" type="button" onClick={() => onViewAll(shelf.category)}>VIEW ALL <span aria-hidden="true">→</span></button>
+      </div>
+    </div>
+    <div className="shelf-track" ref={trackRef} role="list" aria-label={shelf.category + ' films'}>
+      {shelf.movies.map((movie, index) => <button
+        className="shelf-movie-card"
+        type="button"
+        role="listitem"
+        key={movie.id}
+        onClick={() => onMovieClick(movie)}
+        aria-label={'Play ' + movie.movie_name}
+      >
+        <span className="poster-wrap">
+          <img
+            src={getOptimizedPosterUrl(movie.poster, { compact: compactPosters }) || imageFallback}
+            alt=""
+            width="480"
+            height="720"
+            loading={shelfIndex === 0 && index < eagerPosterCount ? 'eager' : 'lazy'}
+            fetchPriority={shelfIndex === 0 && index < 2 ? 'high' : 'auto'}
+            decoding="async"
+            onError={event => { event.currentTarget.src = imageFallback; }}
+          />
+          <span className="play-badge">▶</span>
+        </span>
+        <span className="movie-meta">
+          <strong>{movie.movie_name}</strong>
+          <small>{shelf.category}</small>
+        </span>
+      </button>)}
+    </div>
+  </section>;
+}
+
+
+function MoviePlayerModal({
+  selected,
+  onClose,
+  playback,
+  setPlayback,
+  archiveMedia,
+  onChangeSeason,
+  onChangeEpisode,
+  compactPosters,
+  videoLinks,
+  selectedEpisodeIndex,
+  onSelectEpisode,
+}) {
+  // Keep every movie-specific calculation inside the player boundary. A malformed
+  // legacy item or an unexpected player state must not crash the catalogue screen.
+  const selectedVideoLink = videoLinks[selectedEpisodeIndex]?.url || selected?.movie_link || '';
+  const archivePlayerUrl = getArchiveEmbedUrl(selectedVideoLink);
+  const downloadUrl = getArchiveDownloadUrl(selectedVideoLink);
+  const downloadTarget = isArchiveDownloadUrl(downloadUrl) ? 'reelbox-download-target' : undefined;
+  const sources = Array.isArray(playback?.sources) ? playback.sources : [];
+  const activeVideoSource = sources[playback?.index] || null;
+  const seasons = Array.isArray(archiveMedia?.seasons) ? archiveMedia.seasons : [];
+  const activeSeason = seasons.find(item => String(item.season) === archiveMedia.selectedSeason) || null;
+  const selectedPoster = getOptimizedPosterUrl(selected?.poster, { compact: compactPosters }) || selected?.poster || undefined;
+
+  return <section className="player-modal" role="dialog" aria-modal="true" aria-label={selected.movie_name} onClick={event => event.stopPropagation()}>
+    <div className="player-modal-top player-modal-top-clean">
+      <button className="close" onClick={onClose} aria-label="Close player">×</button>
+    </div>
+    {videoLinks.length > 1 && <div className="episode-tabs" role="tablist" aria-label="Movie episodes">
+      {videoLinks.map((link, index) => <button
+        key={link.url}
+        type="button"
+        role="tab"
+        aria-selected={selectedEpisodeIndex === index}
+        className={selectedEpisodeIndex === index ? 'episode-tab active' : 'episode-tab'}
+        onClick={() => onSelectEpisode(index)}
+      >{link.title || 'Episode ' + (index + 1)}</button>)}
+    </div>}
+    <div className="video-frame">
+      {playback.status === 'idle' || playback.status === 'resolving'
+        ? <div className="player-loading" role="status"><span className="player-spinner" /><strong>Starting playback…</strong><small>Connecting to your video source. This may take a moment.</small></div>
+        : activeVideoSource
+          ? isHlsSource(activeVideoSource.url)
+            ? <HlsVideoPlayer key={activeVideoSource.url} source={activeVideoSource.url} poster={selectedPoster}
+                onPlaybackError={() => setPlayback(current => ({ ...current, status: 'fallback', sources: [], index: 0 }))} />
+            : <video key={activeVideoSource.url} controls autoPlay playsInline preload="metadata" poster={selectedPoster}
+                onLoadedMetadata={event => {
+                  if (playback.resumeAt > 0) {
+                    event.currentTarget.currentTime = getFailoverResumeTime(playback.resumeAt, event.currentTarget.duration);
+                    setPlayback(current => ({ ...current, resumeAt: 0 }));
+                  }
+                }}
+                onError={event => setPlayback(current => current.index + 1 < sources.length
+                  ? { ...current, index: current.index + 1, resumeAt: getFailoverResumeTime(event.currentTarget.currentTime, event.currentTarget.duration) }
+                  : { ...current, status: 'fallback', sources: [], index: 0, resumeAt: 0 })}>
+                <source src={getArchiveStreamUrl(activeVideoSource.url)} type="video/mp4" />
+                <a href={activeVideoSource.url}>Open video source</a>
+              </video>
+          : archivePlayerUrl
+            ? <iframe key={archivePlayerUrl} title={selected.movie_name + ' — Internet Archive fallback player'} src={archivePlayerUrl} width="640" height="480" allow="autoplay; fullscreen; picture-in-picture; encrypted-media" allowFullScreen loading="eager" referrerPolicy="strict-origin-when-cross-origin" />
+            : <div className="player-unavailable"><strong>This video could not start in the player.</strong><a href={selectedVideoLink} target="_blank" rel="noreferrer">Open on Internet Archive</a></div>}
+    </div>
+    {seasons.length > 0 && activeSeason && <div className="episode-controls" aria-label="Season and episode selection">
+      <label>SEASON
+        <select value={archiveMedia.selectedSeason} onChange={event => onChangeSeason(event.target.value)} aria-label="Select season">
+          {seasons.map(item => <option key={item.season} value={String(item.season)}>Season {item.season}</option>)}
+        </select>
+      </label>
+      <label>EPISODE
+        <select value={archiveMedia.selectedEpisodeKey} onChange={event => onChangeEpisode(event.target.value)} aria-label="Select episode">
+          {activeSeason.episodes.map(episode => <option key={String(episode.season) + ':' + episode.episode} value={String(episode.season) + ':' + episode.episode}>
+            E{String(episode.episode).padStart(2, '0')} · {episode.title}
+          </option>)}
+        </select>
+      </label>
+    </div>}
+    <iframe name="reelbox-download-target" title="Reelbox download" className="download-target" aria-hidden="true" tabIndex={-1} />
+    <div className="player-info"><div><h2>{selected.movie_name}</h2></div><span className="download-caption">Keep a copy to watch offline</span><a className="download-button" href={downloadUrl} target={downloadTarget} aria-label={'Download ' + selected.movie_name} download>DOWNLOAD VIDEO ↓</a></div>
+  </section>;
+}
+
+function MovieBrowser() {
+  const [initialCatalog] = useState(() => readHomeCatalogSnapshot());
+  const compactPosters = typeof window !== 'undefined' && (
+    window.innerWidth <= 620 ||
+    window.navigator?.connection?.saveData === true ||
+    /(?:slow-2g|2g|3g)/.test(window.navigator?.connection?.effectiveType || '')
   );
+  const eagerPosterCount = typeof window !== 'undefined' && window.innerWidth <= 620 ? 2 : 4;
+  const [homeShelves, setHomeShelves] = useState(() => initialCatalog?.shelves || []);
+  const [movies, setMovies] = useState([]);
+  const [category, setCategory] = useState('');
+  const [query, setQuery] = useState(() => typeof window !== 'undefined' && typeof window.__REELBOX_PENDING_QUERY__ === 'string' ? window.__REELBOX_PENDING_QUERY__ : '');
+  const [debouncedQuery, setDebouncedQuery] = useState(() => typeof window !== 'undefined' && typeof window.__REELBOX_PENDING_QUERY__ === 'string' ? window.__REELBOX_PENDING_QUERY__.trim() : '');
+  const [page, setPage] = useState(0);
+  const [total, setTotal] = useState(0);
+  const [selected, setSelected] = useState(null);
+  const [selectedEpisodeIndex, setSelectedEpisodeIndex] = useState(0);
+  const [playback, setPlayback] = useState({ status: 'idle', sources: [], index: 0 });
+  const [archiveMedia, setArchiveMedia] = useState({ identifier: null, metadata: null, seasons: [], selectedSeason: '', selectedEpisodeKey: '' });
+  const [loading, setLoading] = useState(() => !initialCatalog);
+  const hasCatalogRef = useRef(Boolean(initialCatalog?.shelves.length));
+  const [error, setError] = useState('');
+  const [catalogRefresh, setCatalogRefresh] = useState(0);
+  const [installPrompt, setInstallPrompt] = useState(null);
+  const [showInstallNotice, setShowInstallNotice] = useState(false);
+  const [installHelp, setInstallHelp] = useState(false);
+
+  function selectMovie(candidate) {
+    let movie = null;
+    try {
+      movie = normalizeSelectedMovie(candidate);
+    } catch {
+      // A stale or partially-written catalogue row must not crash the whole app.
+    }
+    if (!movie) {
+      setError('This film has an invalid or unavailable playback link');
+      return;
+    }
+    setError('');
+    setSelectedEpisodeIndex(0);
+    setArchiveMedia({ identifier: null, metadata: null, seasons: [], selectedSeason: '', selectedEpisodeKey: '' });
+    setPlayback({ status: 'resolving', sources: [], index: 0 });
+    setSelected(movie);
+  }
+
+  function selectMovieEpisode(index) {
+    const links = getSafeMovieLinks(selected);
+    if (!Number.isInteger(index) || index < 0 || index >= links.length || index === selectedEpisodeIndex) return;
+    setSelectedEpisodeIndex(index);
+    setArchiveMedia({ identifier: null, metadata: null, seasons: [], selectedSeason: '', selectedEpisodeKey: '' });
+    setPlayback({ status: 'resolving', sources: [], index: 0 });
+  }
+
+  const pageSize = 24;
+  const params = useMemo(() => {
+    const p = new URLSearchParams({ limit: String(pageSize), offset: String(page * pageSize) });
+    if (debouncedQuery) p.set('q', debouncedQuery);
+    if (category) p.set('category', category);
+    return p.toString();
+  }, [debouncedQuery, category, page]);
+
+  useEffect(() => {
+    const normalized = query.trim();
+    if (!normalized) {
+      setDebouncedQuery('');
+      return undefined;
+    }
+    const timeoutId = window.setTimeout(() => setDebouncedQuery(normalized), 250);
+    return () => window.clearTimeout(timeoutId);
+  }, [query]);
+
+  useEffect(() => {
+    const syncBootSearch = () => {
+      const pending = typeof window.__REELBOX_PENDING_QUERY__ === 'string' ? window.__REELBOX_PENDING_QUERY__ : '';
+      setQuery(pending);
+    };
+    syncBootSearch();
+    window.addEventListener('reelbox:boot-search', syncBootSearch);
+    return () => window.removeEventListener('reelbox:boot-search', syncBootSearch);
+  }, []);
+
+  const activeSeason = archiveMedia.seasons.find(item => String(item.season) === archiveMedia.selectedSeason) || null;
+
+  function startEpisode(episode) {
+    if (!archiveMedia.metadata || !archiveMedia.identifier || !episode) return;
+    setArchiveMedia(current => ({
+      ...current,
+      selectedSeason: String(episode.season),
+      selectedEpisodeKey: String(episode.season) + ':' + episode.episode,
+    }));
+    setPlayback({
+      status: 'ready',
+      sources: buildArchivePlaybackSources(archiveMedia.metadata, archiveMedia.identifier, episode.file),
+      index: 0,
+      resumeAt: 0,
+    });
+  }
+
+  function changeSeason(value) {
+    const season = archiveMedia.seasons.find(item => String(item.season) === value);
+    if (season?.episodes[0]) startEpisode(season.episodes[0]);
+  }
+
+  function changeEpisode(value) {
+    const episode = activeSeason?.episodes.find(item => String(item.season) + ':' + item.episode === value);
+    if (episode) startEpisode(episode);
+  }
+
+  useEffect(() => {
+    const refreshAll = () => setCatalogRefresh(value => value + 1);
+    const onStorage = event => {
+      if (event.key === MOVIE_CHANGE_KEY) refreshAll();
+    };
+    let channel = null;
+    try { if (typeof BroadcastChannel === 'function') channel = new BroadcastChannel('reelbox-movies'); }
+    catch { /* BroadcastChannel can be unavailable in restricted browser contexts. */ }
+    if (channel) channel.onmessage = event => {
+      if (event.data?.type === 'changed') refreshAll();
+    };
+    window.addEventListener('storage', onStorage);
+    return () => {
+      channel?.close();
+      window.removeEventListener('storage', onStorage);
+    };
+  }, []);
+
+  useEffect(() => {
+    // A valid local snapshot is already enough to show the complete app shell.
+    // Revalidate in the background without keeping the static boot screen over it.
+    if (initialCatalog?.shelves.length) revealAppShell();
+    let active = true;
+    const controller = new AbortController();
+    const homeRequest = !debouncedQuery && !category && page === 0;
+    if (!hasCatalogRef.current || !homeRequest) setLoading(true);
+    setError('');
+    fetchCatalogData(new URLSearchParams(params), controller.signal)
+      .then(({ data, grouped }) => {
+        if (!active) return;
+        if (grouped) {
+          const homeCatalog = normalizeHomeCatalog(data);
+          setHomeShelves(homeCatalog.shelves);
+          setMovies([]);
+          setTotal(homeCatalog.total);
+          if (homeCatalog.shelves.length) {
+            writeLocalStorage('reelbox-home-shelves-v1', JSON.stringify(homeCatalog));
+          }
+        } else {
+          const safeCatalog = normalizeCatalogData(data);
+          setMovies(safeCatalog.movies);
+          setTotal(safeCatalog.total);
+        }
+        hasCatalogRef.current = true;
+        revealAppShell();
+      })
+      .catch(e => {
+        if (active && e.name !== 'AbortError') {
+          setError(e.message);
+          if (!hasCatalogRef.current) revealAppShell();
+        }
+      })
+      .finally(() => { if (active) setLoading(false); });
+    return () => { active = false; controller.abort(); };
+  }, [params, catalogRefresh, debouncedQuery, category, page]);
+
+  useEffect(() => {
+    if (movies.length) revealAppShell();
+  }, [movies.length]);
+
+  useEffect(() => {
+    const openPendingCategory = () => {
+      const pending = window.__REELBOX_PENDING_CATEGORY__;
+      if (typeof pending !== 'string' || !pending.trim()) return;
+      window.__REELBOX_PENDING_CATEGORY__ = null;
+      setPage(0);
+      setCategory(pending);
+    };
+    openPendingCategory();
+    window.addEventListener('reelbox:boot-category-selected', openPendingCategory);
+    return () => window.removeEventListener('reelbox:boot-category-selected', openPendingCategory);
+  }, []);
+
+  useEffect(() => {
+    const openPendingMovie = () => {
+      const pending = window.__REELBOX_PENDING_MOVIE__;
+      if (!pending || (!movies.length && !homeShelves.length)) return;
+      const visibleMovies = [...movies, ...homeShelves.flatMap(shelf => shelf.movies)];
+      const movie = visibleMovies.find(item => String(item.id) === String(pending.id) || item.movie_link === pending.movie_link) ||
+        normalizeCatalogData({ movies: [pending] }).movies[0];
+      if (!movie) return;
+      window.__REELBOX_PENDING_MOVIE__ = null;
+      selectMovie(movie);
+    };
+    openPendingMovie();
+    window.addEventListener('reelbox:boot-movie-selected', openPendingMovie);
+    return () => window.removeEventListener('reelbox:boot-movie-selected', openPendingMovie);
+  }, [movies, homeShelves]);
+
+  useEffect(() => {
+    let deferred = null;
+    let active = true;
+    const isStandalone = () => {
+      try {
+        return Boolean(window.matchMedia?.('(display-mode: standalone)').matches || window.navigator?.standalone === true);
+      } catch {
+        return window.navigator?.standalone === true;
+      }
+    };
+    const checkInstallState = async (forcePrompt = false) => {
+      try {
+        if (!active || isStandalone()) { setShowInstallNotice(false); return; }
+        const canCheckInstalled = typeof window.navigator?.getInstalledRelatedApps === 'function';
+        const wasInstalled = readLocalStorage('reelbox-pwa-installed') === '1';
+        if (!canCheckInstalled && wasInstalled) { setShowInstallNotice(false); return; }
+        let installed = false;
+        if (canCheckInstalled) {
+          try { installed = (await window.navigator.getInstalledRelatedApps()).some(app => app.platform === 'webapp'); }
+          catch { /* Browser does not expose install-state checks. */ }
+        }
+        if (!active) return;
+        if (installed) {
+          writeLocalStorage('reelbox-pwa-installed', '1');
+          writeLocalStorage('reelbox-install-last-check', Date.now());
+          setShowInstallNotice(false);
+          return;
+        }
+        const lastCheck = Number(readLocalStorage('reelbox-install-last-check') || 0);
+        const dismissedUntil = Number(readLocalStorage('reelbox-install-dismissed-until') || 0);
+        if (forcePrompt || !lastCheck || Date.now() - lastCheck >= INSTALL_CHECK_INTERVAL) {
+          writeLocalStorage('reelbox-install-last-check', Date.now());
+          removeLocalStorage('reelbox-pwa-installed');
+          if (Date.now() >= dismissedUntil && (deferred || wasInstalled)) setShowInstallNotice(true);
+        }
+      } catch {
+        // Install-state detection is optional and must never crash the movie browser.
+        if (active) setShowInstallNotice(false);
+      }
+    };
+    const onBeforeInstall = event => {
+      event.preventDefault();
+      deferred = event;
+      setInstallPrompt(event);
+      checkInstallState(true);
+    };
+    const onInstalled = () => {
+      deferred = null;
+      setInstallPrompt(null);
+      setShowInstallNotice(false);
+      setInstallHelp(false);
+      writeLocalStorage('reelbox-pwa-installed', '1');
+      writeLocalStorage('reelbox-install-last-check', Date.now());
+      removeLocalStorage('reelbox-install-dismissed-until');
+    };
+    window.addEventListener('beforeinstallprompt', onBeforeInstall);
+    window.addEventListener('appinstalled', onInstalled);
+    try {
+      if ('serviceWorker' in navigator) {
+        navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' })
+          .then(registration => registration.update().catch(() => {}))
+          .catch(() => {});
+      }
+    } catch { /* Service workers are optional; they must not prevent the catalogue from rendering. */ }
+    checkInstallState();
+    const intervalId = window.setInterval(checkInstallState, INSTALL_CHECK_INTERVAL);
+    return () => {
+      active = false;
+      window.clearInterval(intervalId);
+      window.removeEventListener('beforeinstallprompt', onBeforeInstall);
+      window.removeEventListener('appinstalled', onInstalled);
+    };
+  }, []);
+
+  async function installReelbox() {
+    if (!installPrompt) { setInstallHelp(true); return; }
+    await installPrompt.prompt();
+    const choice = await installPrompt.userChoice;
+    if (choice?.outcome === 'accepted') { setShowInstallNotice(false); setInstallPrompt(null); }
+  }
+
+  function dismissInstallNotice() {
+    setShowInstallNotice(false);
+    writeLocalStorage('reelbox-install-dismissed-until', Date.now() + INSTALL_CHECK_INTERVAL);
+  }
+
+  function updateSearch(nextQuery) {
+    setPage(0);
+    setQuery(nextQuery);
+  }
+
+  function updateCategory(nextCategory) {
+    setPage(0);
+    setCategory(nextCategory);
+  }
+
+  const showHomeShelves = !category && !debouncedQuery && page === 0 && homeShelves.length > 0;
+
+  function openCategory(categoryName) {
+    setQuery('');
+    setDebouncedQuery('');
+    setPage(0);
+    setCategory(categoryName);
+  }
+
+  useEffect(() => {
+    if (!selected) {
+      setPlayback({ status: 'idle', sources: [], index: 0 });
+      return undefined;
+    }
+    const controller = new AbortController();
+    let active = true;
+    setArchiveMedia({ identifier: null, metadata: null, seasons: [], selectedSeason: '', selectedEpisodeKey: '' });
+    setPlayback({ status: 'resolving', sources: [], index: 0 });
+    const videoLinks = getSafeMovieLinks(selected);
+    const selectedVideoLink = videoLinks[selectedEpisodeIndex]?.url || selected.movie_link;
+    resolveArchivePlaybackSources(selectedVideoLink, controller.signal)
+      .then(media => {
+        if (!active) return;
+        const episode = media.selectedEpisode;
+        setArchiveMedia({
+          identifier: media.identifier,
+          metadata: media.metadata,
+          seasons: media.seasons,
+          selectedSeason: episode ? String(episode.season) : '',
+          selectedEpisodeKey: episode ? String(episode.season) + ':' + episode.episode : '',
+        });
+        setPlayback(media.sources.length
+          ? { status: 'ready', sources: media.sources, index: 0 }
+          : { status: 'fallback', sources: [], index: 0 });
+        if (media.metadataPromise && media.identifier) {
+          media.metadataPromise.then(metadata => {
+            if (!active || !Array.isArray(metadata?.files)) return;
+            const seasons = groupArchiveSeasons(metadata.files);
+            setArchiveMedia(current => ({
+              ...current,
+              metadata,
+              seasons,
+              selectedSeason: current.selectedSeason || (seasons[0] ? String(seasons[0].season) : ''),
+              selectedEpisodeKey: current.selectedEpisodeKey || (seasons[0]?.episodes[0]
+                ? String(seasons[0].episodes[0].season) + ':' + seasons[0].episodes[0].episode
+                : ''),
+            }));
+            const fileName = media.sources[0]?.fileName;
+            if (!fileName || !metadata.files.some(file => file.name === fileName)) return;
+            const alternatives = buildArchivePlaybackSources(metadata, media.identifier, fileName);
+            // Keep the original explicit URL first, then append alternate Archive routes.
+            // A first-source failure can therefore fail over without waiting for a second click.
+            setPlayback(current => {
+              const retained = current.sources.slice(0, current.index + 1);
+              const extra = alternatives.filter(option => !retained.some(item => item.url === option.url));
+              return { ...current, status: 'ready', sources: [...retained, ...extra], index: retained.length ? current.index : 0 };
+            });
+          }).catch(() => {
+            // Metadata enrichment is optional; the already-open video remains playable.
+          });
+        }
+      })
+      .catch(() => {
+        if (active) setPlayback({ status: 'fallback', sources: [], index: 0 });
+      });
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [selected?.id, selected?.movie_link, selected?.movie_links, selectedEpisodeIndex]);
+
+  useEffect(() => {
+    if (!selected) return undefined;
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => { document.body.style.overflow = previousOverflow; };
+  }, [selected]);
+
+  useEffect(() => {
+    const onKey = e => { if (e.key === 'Escape') setSelected(null); };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+
+  return <main className="shell">
+    <header className="topbar">
+      <a className="brand" href="/" aria-label="ReelBox home"><img className="brand-mark-image" src="/branding/reelbox-mark.svg" width="38" height="38" alt="" decoding="async"/><span className="brand-name">ReelBox</span></a>
+      <label className="search-box topbar-search"><span aria-hidden="true">⌕</span><input type="search" enterKeyHint="search" autoComplete="off" value={query} onChange={e => updateSearch(e.target.value)} placeholder="Search movies..." aria-label="Search movies"/></label>
+      <nav className="top-nav"><a className="admin-tab" href="/admin">ADMIN</a></nav>
+    </header>
+    <section className="catalog">
+      <div className="section-heading">
+        <div>
+          <p className="eyebrow">{showHomeShelves ? 'THE COLLECTION' : category ? 'CATEGORY COLLECTION' : 'SEARCH RESULTS'}</p>
+          <h2>{category || (showHomeShelves ? 'Browse by category' : 'Browse films')}</h2>
+        </div>
+        {category && <button className="category-back-button" type="button" onClick={() => updateCategory('')}>← ALL CATEGORIES</button>}
+      </div>
+      {error && <div className="notice error">{error}. Please try again shortly.</div>}
+      {showHomeShelves
+        ? <div className="category-shelves">
+            {homeShelves.map((shelf, shelfIndex) => <CategoryShelf
+              key={shelf.category.toLocaleLowerCase('en')}
+              shelf={shelf}
+              shelfIndex={shelfIndex}
+              eagerPosterCount={eagerPosterCount}
+              compactPosters={compactPosters}
+              onMovieClick={selectMovie}
+              onViewAll={openCategory}
+            />)}
+          </div>
+        : loading ? <div className="grid">{Array.from({length:12},(_,i)=><div className="skeleton-card" key={i}/>)}</div>
+        : movies.length ? <div className="grid">{movies.map((movie,index)=><button className="movie-card" key={movie.id} onClick={()=>selectMovie(movie)}>
+          <span className="poster-wrap"><img src={getOptimizedPosterUrl(movie.poster, { compact: compactPosters }) || imageFallback} alt="" width="480" height="720" loading={index < eagerPosterCount ? 'eager' : 'lazy'} fetchPriority={index < 2 ? 'high' : 'auto'} decoding="async" onError={e=>{e.currentTarget.src=imageFallback}}/><span className="play-badge">▶</span></span>
+          <span className="movie-meta"><strong>{movie.movie_name}</strong><small>{movie.category || 'UNCATEGORIZED'}</small></span>
+        </button>)}</div>
+        : !error && <div className="empty"><span>✳</span><h3>No films found</h3><p>Try another title or category.</p></div>}
+      {!showHomeShelves && <div className="pagination"><button disabled={page===0 || loading} onClick={()=>setPage(p=>Math.max(0,p-1))}>← Previous</button><span>PAGE {page+1} OF {Math.max(1,Math.ceil(total/pageSize))}</span><button disabled={loading || (page+1)*pageSize>=total} onClick={()=>setPage(p=>p+1)}>Next →</button></div>}
+    </section>
+    {showInstallNotice && <aside className="install-prompt" role="region" aria-label="Install Reelbox">
+      <button className="install-dismiss" type="button" onClick={dismissInstallNotice} aria-label="Dismiss install prompt">×</button>
+      <span className="install-mark">R</span>
+      <div className="install-copy"><strong>Install Reelbox</strong><span>Add Reelbox to your desktop or home screen for one-tap access.</span></div>
+      <button className="install-action" type="button" onClick={installReelbox}>INSTALL APP</button>
+    </aside>}
+    {installHelp && <div className="install-help-backdrop" role="presentation" onClick={() => setInstallHelp(false)}>
+      <section className="install-help" role="dialog" aria-modal="true" aria-label="Install Reelbox instructions" onClick={e => e.stopPropagation()}>
+        <button className="install-dismiss" type="button" onClick={() => setInstallHelp(false)} aria-label="Close">×</button>
+        <p className="eyebrow">REELBOX APP</p><h2>Add Reelbox to your device</h2>
+        <p>Open your browser menu and choose <strong>Install app</strong> or <strong>Add to Home screen</strong>. Your browser will create the Reelbox shortcut.</p>
+        <button className="install-action" type="button" onClick={() => setInstallHelp(false)}>GOT IT</button>
+      </section>
+    </div>}
+    {selected && <div className="modal-backdrop" role="presentation" onClick={() => setSelected(null)}>
+      <ErrorBoundary
+        key={String(selected.id) + ':' + selected.movie_link}
+        resetKey={String(selected.id) + ':' + selected.movie_link}
+        fallback={<section className="player-modal player-render-fallback" role="alert" onClick={event => event.stopPropagation()}>
+          <div className="player-unavailable">
+            <strong>This video panel hit a temporary display error.</strong>
+            <p>Your ReelBox catalogue is still available. Close this panel or open the film directly.</p>
+            <div className="player-error-actions">
+              <a href={selected.movie_link} target="_blank" rel="noreferrer">OPEN ON INTERNET ARCHIVE</a>
+              <button type="button" onClick={() => setSelected(null)}>CLOSE PLAYER</button>
+            </div>
+          </div>
+        </section>}
+      >
+        <MoviePlayerModal
+          selected={selected}
+          onClose={() => setSelected(null)}
+          playback={playback}
+          setPlayback={setPlayback}
+          archiveMedia={archiveMedia}
+          onChangeSeason={changeSeason}
+          onChangeEpisode={changeEpisode}
+          compactPosters={compactPosters}
+          videoLinks={getSafeMovieLinks(selected)}
+          selectedEpisodeIndex={selectedEpisodeIndex}
+          onSelectEpisode={selectMovieEpisode}
+        />
+      </ErrorBoundary>
+    </div>}
+  </main>;
+}
+
+
+const AdminPanel = lazy(() => import('./AdminPanel.jsx'));
+
+export default function App() {
+  useEffect(() => {
+    // Keep the one-shot crash guard until the app has been stable for a while.
+    // This avoids repeated reloads when a lazy screen or catalogue request fails late.
+    const stableTimer = window.setTimeout(() => {
+      try {
+        window.sessionStorage.removeItem('reelbox-root-recovery-v1');
+        window.sessionStorage.removeItem('reelbox-root-crash-v1');
+      } catch { /* Recovery markers are optional. */ }
+    }, 30_000);
+    return () => window.clearTimeout(stableTimer);
+  }, []);
+  return window.location.pathname === '/admin'
+    ? <Suspense fallback={<main className="admin-shell" aria-busy="true"><p className="eyebrow">LOADING ADMIN…</p></main>}><AdminPanel /></Suspense>
+    : <MovieBrowser />;
 }

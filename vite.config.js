@@ -1,5 +1,6 @@
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
+import legacy from '@vitejs/plugin-legacy';
 import { existsSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 
@@ -33,7 +34,22 @@ function localApi() {
 }
 
 export default defineConfig({
-  plugins: [react(), localApi()],
+  plugins: [
+    react(),
+    legacy({
+      // Cover older Android TV/WebView and desktop browsers without sending
+      // the larger legacy bundle to modern browsers.
+      targets: ['Chrome >= 49', 'Firefox >= 45', 'Safari >= 10', 'iOS >= 10', 'Edge >= 15'],
+      polyfills: true,
+      // DOM APIs are not discovered by usage-based core-js detection. Keep
+      // these shims out of the modern bundle and load them before legacy app code.
+      additionalLegacyPolyfills: [
+        'abortcontroller-polyfill/dist/abortcontroller-polyfill-only',
+        'whatwg-fetch',
+      ],
+    }),
+    localApi(),
+  ],
   server: {
     port: 3000,
     open: true
