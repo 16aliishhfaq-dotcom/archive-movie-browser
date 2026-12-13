@@ -1,26 +1,39 @@
-export const ARCHIVE_STREAM_PROXY = 'https://archive-movie-proxy.2aliishhfaq.workers.dev';
-export const FMP4_RANGE_CHUNK_BYTES = 8 * 1024 * 1024;
-
-const ARCHIVE_HOST = host => host === 'archive.org' || host.endsWith('.archive.org');
-const FMP4_EXTENSION = /\.(?:mp4|m4v|mpeg4)$/i;
-
 /**
- * Route public Internet Archive MP4 files through the range-aware edge proxy.
- * Keep non-Archive URLs untouched; the Worker intentionally only allows archive.org.
+ * Keep Archive.org media URLs direct so the browser can issue its own byte-range
+ * requests without routing the video payload through a Worker.
  */
 export function getArchiveStreamUrl(source) {
+  return typeof source === 'string' ? source : '';
+}
+
+export function getArchiveDownloadUrl(source) {
+  if (typeof source !== 'string' || !source.trim()) return '';
   try {
-    const target = new URL(source);
-    if (target.protocol !== 'https:' || !ARCHIVE_HOST(target.hostname.toLowerCase())) return source;
-    if (!FMP4_EXTENSION.test(target.pathname)) return source;
-    const proxy = new URL('/stream', ARCHIVE_STREAM_PROXY);
-    proxy.searchParams.set('url', target.toString());
-    return proxy.toString();
+    const url = new URL(source);
+    const host = url.hostname.toLowerCase();
+    if (url.protocol === 'https:' && (host === 'archive.org' || host.endsWith('.archive.org'))) {
+      const parts = url.pathname.split('/').filter(Boolean);
+      if (parts[0] === 'download' && parts[1]) url.searchParams.set('download', '1');
+    }
+    return url.toString();
   } catch {
-    return source;
+    return '';
+  }
+}
+
+export function isArchiveDownloadUrl(source) {
+  try {
+    const url = new URL(source);
+    const host = url.hostname.toLowerCase();
+    return url.protocol === 'https:' && (host === 'archive.org' || host.endsWith('.archive.org')) && url.pathname.startsWith('/download/');
+  } catch {
+    return false;
   }
 }
 
 export function isFmp4FileName(name) {
-  return typeof name === 'string' && FMP4_EXTENSION.test(name);
+  if (typeof name !== 'string') return false;
+  const filename = name.split(/[?#]/, 1)[0];
+  const extension = filename.slice(filename.lastIndexOf('.') + 1).toLowerCase();
+  return ['mp4', 'm4v', 'mpeg4'].includes(extension);
 }

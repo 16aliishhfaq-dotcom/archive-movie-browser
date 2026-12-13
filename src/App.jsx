@@ -1,5 +1,5 @@
 import React, { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
-import { getArchiveStreamUrl } from './services/archiveStream.js';
+import { getArchiveStreamUrl, getArchiveDownloadUrl, isArchiveDownloadUrl } from './services/archiveStream.js';
 import { normalizeSelectedMovie } from './services/movieSelection.js';
 import { normalizeMovieLinks } from './services/movieLinks.js';
 import ErrorBoundary from './components/ErrorBoundary.jsx';
@@ -37,30 +37,6 @@ function requestSignal(signal, timeoutMs) {
     else signal.addEventListener('abort', () => controller.abort(), { once: true });
   }
   return controller.signal;
-}
-
-function getDownloadUrl(source, movieTitle, directArchive = false) {
-  if (typeof source !== 'string' || !source.trim()) return '';
-  try {
-    const url = new URL(source);
-    const host = url.hostname.toLowerCase();
-    if (host === 'archive.org' || host.endsWith('.archive.org')) {
-      const parts = url.pathname.split('/').filter(Boolean);
-      if (parts[0] === 'download' && parts[1]) {
-        if (directArchive) {
-          url.searchParams.set('download', '1');
-          return url.toString();
-        }
-        const proxy = new URL('https://archive-movie-proxy.2aliishhfaq.workers.dev/');
-        proxy.searchParams.set('url', url.toString());
-        proxy.searchParams.set('download', '1');
-        proxy.searchParams.set('filename', movieTitle || 'Reelbox Movie');
-        return proxy.toString();
-      }
-      if (parts[0] === 'details' && parts[1]) return url.toString();
-    }
-    return url.toString();
-  } catch { return typeof source === 'string' ? source : ''; }
 }
 
 function getArchiveEmbedUrl(source) {
@@ -592,10 +568,8 @@ function MoviePlayerModal({
   // legacy item or an unexpected player state must not crash the catalogue screen.
   const selectedVideoLink = videoLinks[selectedEpisodeIndex]?.url || selected?.movie_link || '';
   const archivePlayerUrl = getArchiveEmbedUrl(selectedVideoLink);
-  const downloadUrl = getDownloadUrl(selectedVideoLink, selected?.movie_name, selected?.direct_archive);
-  const downloadTarget = typeof downloadUrl === 'string' && downloadUrl.startsWith('https://archive-movie-proxy.2aliishhfaq.workers.dev/')
-    ? 'reelbox-download-target'
-    : undefined;
+  const downloadUrl = getArchiveDownloadUrl(selectedVideoLink);
+  const downloadTarget = isArchiveDownloadUrl(downloadUrl) ? 'reelbox-download-target' : undefined;
   const sources = Array.isArray(playback?.sources) ? playback.sources : [];
   const activeVideoSource = sources[playback?.index] || null;
   const seasons = Array.isArray(archiveMedia?.seasons) ? archiveMedia.seasons : [];
