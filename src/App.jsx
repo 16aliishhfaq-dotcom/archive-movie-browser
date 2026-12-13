@@ -816,13 +816,12 @@ function MovieBrowser() {
   useEffect(() => {
     const openPendingMovie = () => {
       const pending = window.__REELBOX_PENDING_MOVIE__;
-      if (!pending || (!movies.length && !homeShelves.length)) return;
-      const visibleMovies = [...movies, ...homeShelves.flatMap(shelf => shelf.movies)];
-      const movie = visibleMovies.find(item => String(item.id) === String(pending.id) || item.movie_link === pending.movie_link) ||
-        normalizeCatalogData({ movies: [pending] }).movies[0];
-      if (!movie) return;
+      if (!pending || typeof pending !== 'object') return;
+      // The boot screen has its own cache and can render before the React catalogue
+      // finishes loading. Do not wait for `movies`/`homeShelves`: the clicked card
+      // already contains the complete movie record needed to open the player.
       window.__REELBOX_PENDING_MOVIE__ = null;
-      selectMovie(movie);
+      selectMovie(pending);
     };
     openPendingMovie();
     window.addEventListener('reelbox:boot-movie-selected', openPendingMovie);
