@@ -1128,3 +1128,33 @@
   .modal-backdrop { height: 100vh; }
   .player-modal { max-height: calc(100vh - 24px); }
 }
+
+
+/* Bilingual download guidance stays directly below the download action. */
+.player-info .download-action {
+  display: flex;
+  flex: 0 0 auto;
+  flex-direction: column;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  max-width: 100%;
+}
+.player-info .download-help {
+  display: block;
+  max-width: 100%;
+  color: #aaa79e;
+  font-family: 'DM Mono', monospace;
+  font-size: 9px;
+  line-height: 1.5;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 700px) {
+  .player-info .download-action { width: 100%; }
+  .player-info .download-help { font-size: 10px; }
+}
+@media (orientation: landscape) and (max-height: 560px) {
+  .player-info .download-action { width: auto; max-width: 48%; gap: 3px; }
+  .player-info .download-help { font-size: 8px; }
+}
