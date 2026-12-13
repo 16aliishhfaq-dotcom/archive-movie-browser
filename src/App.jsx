@@ -628,7 +628,7 @@ function MoviePlayerModal({
       </label>
     </div>}
     <iframe name="reelbox-download-target" title="Reelbox download" className="download-target" aria-hidden="true" tabIndex={-1} />
-    <div className="player-info"><div><h2>{selected.movie_name}</h2></div><a className="download-button" href={downloadUrl} target={downloadTarget} aria-label={'Download ' + selected.movie_name} download><span>DOWNLOAD VIDEO ↓</span><small className="download-help" lang="hi">वीडियो डाउनलोड करें · Download Video</small></a></div>
+    <div className="player-info"><div><h2>{selected.movie_name}</h2></div><a className="download-button" href={downloadUrl} target={downloadTarget} aria-label={'Download ' + selected.movie_name} download><span>DOWNLOAD VIDEO ↓</span><small className="download-help" lang="hi">Download Video | डाउनलोड वीडियो</small></a></div>
   </section>;
 }
 
