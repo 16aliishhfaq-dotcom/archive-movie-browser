@@ -1,7 +1,6 @@
 import React, { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { getArchiveStreamUrl, getArchiveDownloadUrl, isArchiveDownloadUrl } from './services/archiveStream.js';
-import { normalizeSelectedMovie } from './services/movieSelection.js';
-import { normalizeMovieLinks } from './services/movieLinks.js';
+import { normalizeSelectedMovie, getSafeMovieLinks } from './services/movieSelection.js';
 import ErrorBoundary from './components/ErrorBoundary.jsx';
 import { readLocalStorage, writeLocalStorage, removeLocalStorage } from './services/safeStorage.js';
 import { normalizeCatalogData, getOptimizedPosterUrl } from './services/catalogData.js';
@@ -661,8 +660,17 @@ function MovieBrowser() {
   const [installHelp, setInstallHelp] = useState(false);
 
   function selectMovie(candidate) {
-    const movie = normalizeSelectedMovie(candidate);
-    if (!movie) return;
+    let movie = null;
+    try {
+      movie = normalizeSelectedMovie(candidate);
+    } catch {
+      // A stale or partially-written catalogue row must not crash the whole app.
+    }
+    if (!movie) {
+      setError('This film has an invalid or unavailable playback link');
+      return;
+    }
+    setError('');
     setSelectedEpisodeIndex(0);
     setArchiveMedia({ identifier: null, metadata: null, seasons: [], selectedSeason: '', selectedEpisodeKey: '' });
     setPlayback({ status: 'resolving', sources: [], index: 0 });
@@ -670,7 +678,7 @@ function MovieBrowser() {
   }
 
   function selectMovieEpisode(index) {
-    const links = normalizeMovieLinks(selected?.movie_links, selected?.movie_link);
+    const links = getSafeMovieLinks(selected);
     if (!Number.isInteger(index) || index < 0 || index >= links.length || index === selectedEpisodeIndex) return;
     setSelectedEpisodeIndex(index);
     setArchiveMedia({ identifier: null, metadata: null, seasons: [], selectedSeason: '', selectedEpisodeKey: '' });
@@ -935,7 +943,7 @@ function MovieBrowser() {
     let active = true;
     setArchiveMedia({ identifier: null, metadata: null, seasons: [], selectedSeason: '', selectedEpisodeKey: '' });
     setPlayback({ status: 'resolving', sources: [], index: 0 });
-    const videoLinks = normalizeMovieLinks(selected.movie_links, selected.movie_link);
+    const videoLinks = getSafeMovieLinks(selected);
     const selectedVideoLink = videoLinks[selectedEpisodeIndex]?.url || selected.movie_link;
     resolveArchivePlaybackSources(selectedVideoLink, controller.signal)
       .then(media => {
@@ -974,6 +982,8 @@ function MovieBrowser() {
               const extra = alternatives.filter(option => !retained.some(item => item.url === option.url));
               return { ...current, status: 'ready', sources: [...retained, ...extra], index: retained.length ? current.index : 0 };
             });
+          }).catch(() => {
+            // Metadata enrichment is optional; the already-open video remains playable.
           });
         }
       })
@@ -1072,7 +1082,7 @@ function MovieBrowser() {
           onChangeSeason={changeSeason}
           onChangeEpisode={changeEpisode}
           compactPosters={compactPosters}
-          videoLinks={normalizeMovieLinks(selected.movie_links, selected.movie_link)}
+          videoLinks={getSafeMovieLinks(selected)}
           selectedEpisodeIndex={selectedEpisodeIndex}
           onSelectEpisode={selectMovieEpisode}
         />
