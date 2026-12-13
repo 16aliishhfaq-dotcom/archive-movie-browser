@@ -4,6 +4,7 @@ import App from './App';
 import ErrorBoundary from './components/ErrorBoundary';
 import { recoverStaleAppAssets, repairAppShell, isStaleAppAssetError } from './services/appRecovery.js';
 import './index.css';
+import './legacy.css';
 
 document.title = 'ReelBox — Films worth finding';
 const canonical = 'https://reelboxe.vercel.app' + location.pathname;

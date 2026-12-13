@@ -1,0 +1,248 @@
+/* Compatibility styles for older Smart-TV browsers and Android WebViews. */
+
+a:focus,
+button:focus,
+input:focus,
+select:focus,
+textarea:focus {
+  outline: 2px solid #e9f56b;
+  outline-offset: 3px;
+}
+
+/* Baseline flex layouts work when CSS Grid is missing or unsupported. */
+.grid {
+  display: flex;
+  flex-wrap: wrap;
+  margin: -9px;
+}
+
+.grid > .movie-card {
+  flex: 0 0 calc(16.6667% - 18px);
+  width: calc(16.6667% - 18px);
+  margin: 9px;
+}
+
+.shelf-track,
+.reelbox-boot-track {
+  display: flex;
+}
+
+.shelf-movie-card,
+.reelbox-boot-card {
+  flex: 0 0 calc((100% - 90px) / 6);
+  width: calc((100% - 90px) / 6);
+  margin-right: 18px;
+}
+
+.modal-backdrop,
+.app-crash-screen {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.modal-backdrop {
+  background: rgba(0, 0, 0, .87);
+}
+
+.player-modal {
+  width: 100%;
+  max-width: 1000px;
+  max-height: 94vh;
+  overflow-y: auto;
+}
+
+.admin-content {
+  width: 100%;
+  max-width: 780px;
+}
+
+.app-crash-card {
+  width: 100%;
+  max-width: 440px;
+  margin: auto;
+}
+
+/* Aspect-ratio fallbacks are independent of Grid support. */
+.poster-wrap,
+.reelbox-boot-poster,
+.skeleton-card,
+.reelbox-boot-skeleton {
+  height: 0;
+  padding-bottom: 150%;
+}
+
+.poster-wrap img,
+.reelbox-boot-poster img {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  width: 100%;
+  height: 100%;
+}
+
+.video-frame {
+  position: relative;
+  height: 0;
+  min-height: 0;
+  max-height: none;
+  padding-bottom: 56.25%;
+}
+
+.video-frame video,
+.video-frame iframe {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
+}
+
+/* CSS Grid is available in newer TV browsers; retain the flex path below it. */
+@supports (display: grid) {
+  .grid {
+    display: grid;
+    margin: 0;
+  }
+
+  .grid > .movie-card {
+    flex: initial;
+    width: auto;
+    margin: 0;
+  }
+
+  .shelf-track,
+  .reelbox-boot-track {
+    display: grid;
+  }
+
+  .modal-backdrop,
+  .app-crash-screen {
+    display: grid;
+  }
+}
+
+/* Modern engines can use the native poster and video aspect ratios. */
+@supports (aspect-ratio: 1 / 1) {
+  .poster-wrap,
+  .reelbox-boot-poster,
+  .skeleton-card,
+  .reelbox-boot-skeleton {
+    height: auto;
+    padding-bottom: 0;
+  }
+
+  .poster-wrap img,
+  .reelbox-boot-poster img {
+    position: static;
+  }
+
+  .video-frame {
+    height: auto;
+    padding-bottom: 0;
+    aspect-ratio: 16 / 9;
+  }
+}
+
+/* Responsive flex column counts for browsers that cannot use the Grid layout. */
+@media (max-width: 1050px) {
+  .grid > .movie-card {
+    flex-basis: calc(25% - 18px);
+    width: calc(25% - 18px);
+  }
+
+  .shelf-movie-card,
+  .reelbox-boot-card {
+    flex-basis: calc((100% - 45px) / 4);
+    width: calc((100% - 45px) / 4);
+    margin-right: 15px;
+  }
+}
+
+@media (max-width: 650px) {
+  .grid > .movie-card {
+    flex-basis: calc(50% - 18px);
+    width: calc(50% - 18px);
+  }
+
+  .shelf-movie-card,
+  .reelbox-boot-card {
+    flex-basis: 42%;
+    width: 42%;
+    margin-right: 11px;
+  }
+
+  .player-modal {
+    max-height: 96vh;
+  }
+}
+
+@media (max-width: 420px) {
+  .grid {
+    margin: -5px;
+  }
+
+  .grid > .movie-card {
+    flex-basis: calc(50% - 10px);
+    width: calc(50% - 10px);
+    margin: 5px;
+  }
+}
+
+@media (orientation: landscape) and (max-height: 520px) {
+  .player-modal {
+    max-height: 96vh;
+  }
+
+  .video-frame {
+    max-height: 68vh;
+  }
+}
+
+/* Fallbacks for CSS functions and dynamic viewport units missing on old WebViews. */
+@supports not (width: min(100%, 1000px)) {
+  .player-modal {
+    width: 100%;
+    max-width: 1000px;
+  }
+
+  .admin-content {
+    width: 100%;
+    max-width: 780px;
+  }
+
+  .shell,
+  .admin-shell {
+    width: 100%;
+  }
+
+  .app-crash-card {
+    width: 100%;
+    max-width: 440px;
+  }
+}
+
+@supports not (height: 100dvh) {
+  .player-modal {
+    max-height: 94vh;
+  }
+
+  .video-frame {
+    max-height: 68vh;
+  }
+
+  .app-crash-screen {
+    min-height: 100vh;
+  }
+}
+
+/* Add spacing for flex controls on browsers without flexbox gap. */
+@supports not (gap: 1px) {
+  .category-shelf-actions > * + *,
+  .top-nav > * + *,
+  .episode-tabs > * + * {
+    margin-left: 8px;
+  }
+}
